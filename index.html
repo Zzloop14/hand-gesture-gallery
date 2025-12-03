@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <!-- 关键：适配移动端视口，禁止缩放 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Mobile Hand Gallery</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { margin: 0; padding: 0; background-color: #050505; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; touch-action: none; /* 禁止触摸滚动 */ }
+        #canvas-container { position: relative; width: 100vw; height: 100vh; }
+        
+        /* 移动端镜像显示，确保手势直观 */
+        canvas { display: block; transform: scaleX(-1); position: absolute; top: 0; left: 0; z-index: 1; object-fit: cover; width: 100%; height: 100%; }
+        
+        /* 清晰大图层 - 适配竖屏 */
+        #full-image-overlay {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 90vw; /* 宽度占90% */
+            height: auto;
+            max-height: 80vh;
+            z-index: 2; 
+            opacity: 0;
+            transition: opacity 0.4s ease-in-out;
+            border-radius: 12px;
+            box-shadow: 0 0 20px rgba(0,0,0,0.8);
+            pointer-events: none; 
+            object-fit: contain;
+        }
+
+        /* 移动端 UI 调整 */
+        #ui-layer { 
+            position: absolute; 
+            top: 10px; 
+            left: 10px; 
+            right: 10px;
+            z-index: 100; 
+            background: rgba(0, 0, 0, 0.5); 
+            padding: 10px; 
+            border-radius: 8px; 
+            backdrop-filter: blur(3px); 
+            color: white;
+            font-size: 14px;
+        }
+        input[type="file"] { color: white; font-size: 12px; max-width: 100%; }
+        #status { margin-top: 5px; font-size: 12px; color: #ccc; }
+        .input_video { display: none; }
+        .loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; font-size: 18px; display: none; z-index: 200; text-align: center;}
+        .error-msg { color: #ff6b6b; font-weight: bold; margin-top: 5px; display:none; font-size: 12px; line-height: 1.4;}
+
+        /* 操作反馈图标 */
+        .action-feedback {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 60px;
+            color: rgba(0, 255, 0, 0.9);
+            z-index: 5;
+            opacity: 0;
+            pointer-events: none;
+            border: 3px solid rgba(0,255,0,0.5);
+            border-radius: 50%;
+            width: 100px;
+            height: 100px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0,0,0,0.4);
+        }
+        @keyframes popupAnim {
+            0% { opacity: 0; transform: translate(-50%, -50%) scale(0.5); }
+            30% { opacity: 1; transform: translate(-50%, -50%) scale(1.1); }
+            100% { opacity: 0; transform: translate(-50%, -50%) scale(1.2); }
+        }
+    </style>
+</head>
+<body>
+
+<div id="canvas-container">
+    <canvas id="output_canvas"></canvas>
+    <img id="full-image-overlay" src="" alt="Photo">
+    <div id="action-icon" class="action-feedback"></div>
+
+    <div id="ui-layer">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span><b>手势画廊</b></span>
+            <span id="fps" style="font-size:10px; color:#aaa;"></span>
+        </div>
+        <div style="margin: 5px 0; font-size: 12px; opacity: 0.9; line-height: 1.5;">
+            ✊握拳:爱心 | 🖐张手:看图<br>
+            ☝️指上:上一张 | 👇指下:下一张
+        </div>
+        <!-- 移动端主要是手动导入比较稳 -->
+        <input type="file" id="file-input" multiple accept="image/*">
+        <div id="status">请授予相机权限...</div>
+        <div id="error-log" class="error-msg"></div>
+        <div id="gesture-debug" style="margin-top:5px; color: #0f0; font-size:12px;">手势: 等待中</div>
+    </div>
+    <div class="loading" id="loading-text">处理中...<br><span style="font-size:12px">若卡顿请减少图片</span></div>
+</div>
+<video class="input_video" playsinline></video> <!-- playsinline 对 iOS 很重要 -->
+
+<script>
+    /* ==========================================
+       移动端优化配置
+       ========================================== */
+    const IMAGE_CONFIG = {
+        folder: './images/',  
+        files: ['1.jpg', '2.jpg', '3.jpg' ,'4.jpg'] // 请确保这些文件存在
+    };
+
+    const PARTICLE_COUNT = 1500; // 降低粒子数以保证手机流畅度
+    const SWITCH_COOLDOWN = 800; 
+    
+    const STATE = { HEART: 'heart', PHOTO: 'photo' };
+    let currentState = STATE.HEART;
+    let loadedImages = []; 
+    let currentImageIndex = 0;
+    let particles = [];
+    let lastSwitchTime = 0;
+    
+    const canvas = document.getElementById('output_canvas');
+    const ctx = canvas.getContext('2d');
+    const overlayImg = document.getElementById('full-image-overlay');
+    const statusDiv = document.getElementById('status');
+    const debugDiv = document.getElementById('gesture-debug');
+    const loadingDiv = document.getElementById('loading-text');
+    const errorDiv = document.getElementById('error-log');
+    const actionIcon = document.getElementById('action-icon');
+
+    function resizeCanvas() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        // 重新计算粒子目标
+        if (currentState === STATE.HEART) calculateHeartTargets();
+        else calculateImageTargets(currentImageIndex);
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    /* ==================== 1. 粒子系统 ==================== */
+    class Particle {
+        constructor() {
+            this.x = Math.random() * canvas.width;
+            this.y = Math.random() * canvas.height;
+            this.tx = this.x; this.ty = this.y;
+            this.vx = 0; this.vy = 0;
+            this.col = 'rgba(255,255,255,1)';
+            this.size = Math.random() * 2 + 1; // 稍微调大一点点以便手机看清
+            this.friction = 0.90; // 稍微增加阻力减少计算抖动
+            this.ease = 0.15;
+        }
+        update() {
+            const dx = this.tx - this.x;
+            const dy = this.ty - this.y;
+            this.vx += dx * this.ease; this.vy += dy * this.ease;
+            this.vx *= this.friction; this.vy *= this.friction;
+            this.x += this.vx; this.y += this.vy;
+        }
+        draw(ctx) {
+            ctx.fillStyle = this.col;
+            ctx.fillRect(this.x, this.y, this.size, this.size);
+        }
+    }
+    for(let i=0; i<PARTICLE_COUNT; i++) particles.push(new Particle());
+
+    /* ==================== 2. 目标计算 ==================== */
+    function calculateHeartTargets() {
+        overlayImg.style.opacity = '0';
+        const cx = canvas.width / 2;
+        const cy = canvas.height / 2;
+        // 适配手机屏幕较窄的情况
+        const scale = Math.min(canvas.width, canvas.height) / 40; 
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            let t = Math.random() * Math.PI * 2;
+            let r = Math.sqrt(Math.random());
+            let hx = 16 * Math.pow(Math.sin(t), 3);
+            let hy = -(13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+            particles[i].tx = cx + (hx * scale * r);
+            particles[i].ty = cy + (hy * scale * r);
+            
+            if (r > 0.8) particles[i].col = `rgba(255, ${50 + Math.random()*50}, ${50 + Math.random()*50}, 1)`;
+            else particles[i].col = `rgba(${150 + Math.random()*100}, 0, 0, 0.8)`;
+        }
+    }
+
+    function calculateImageTargets(imgIndex) {
+        if (loadedImages.length === 0) { generateDefaultGrid(); return; }
+        const imgData = loadedImages[imgIndex % loadedImages.length];
+        
+        overlayImg.src = imgData.src;
+        overlayImg.style.opacity = '1';
+
+        const px = imgData.pixels;
+        const w = imgData.width;
+        const h = imgData.height;
+        
+        // 移动端全屏适配：Contain 模式
+        const scale = Math.min((canvas.width * 0.9) / w, (canvas.height * 0.8) / h);
+        const offX = (canvas.width - w * scale) / 2;
+        const offY = (canvas.height - h * scale) / 2;
+        
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const randX = Math.floor(Math.random() * w);
+            const randY = Math.floor(Math.random() * h);
+            const pIndex = (randY * w + randX) * 4;
+            particles[i].tx = offX + randX * scale;
+            particles[i].ty = offY + randY * scale;
+            const r = px[pIndex], g = px[pIndex+1], b = px[pIndex+2], a = px[pIndex+3] / 255;
+            particles[i].col = `rgba(${r},${g},${b},${a * 0.2})`; // 背景更暗一点
+        }
+    }
+
+    function generateDefaultGrid() {
+        const cols = Math.floor(Math.sqrt(PARTICLE_COUNT));
+        const spacing = canvas.width / cols;
+        const startX = 0;
+        const startY = (canvas.height - (PARTICLE_COUNT/cols) * spacing) / 2;
+        for(let i=0; i<PARTICLE_COUNT; i++) {
+            const c = i % cols;
+            const r = Math.floor(i / cols);
+            particles[i].tx = startX + c * spacing;
+            particles[i].ty = startY + r * spacing;
+            particles[i].col = `hsl(${(i/PARTICLE_COUNT)*360}, 70%, 60%)`;
+        }
+    }
+
+    /* ==================== 3. 图片加载 ==================== */
+    async function processImage(source) {
+        return new Promise((resolve) => {
+            const img = new Image();
+            img.crossOrigin = "Anonymous"; 
+            img.onload = () => {
+                try {
+                    const tmpCanvas = document.createElement('canvas');
+                    const maxSize = 150; // 进一步减小采样尺寸以提升手机处理速度
+                    let w = img.width, h = img.height;
+                    if (w > h && w > maxSize) { h *= maxSize/w; w = maxSize; }
+                    else if (h > maxSize) { w *= maxSize/h; h = maxSize; }
+                    tmpCanvas.width = w; tmpCanvas.height = h;
+                    const tctx = tmpCanvas.getContext('2d');
+                    tctx.drawImage(img, 0, 0, w, h);
+                    const data = tctx.getImageData(0, 0, w, h);
+                    loadedImages.push({ width: w, height: h, pixels: data.data, src: source });
+                    resolve(true);
+                } catch (e) {
+                    resolve(false);
+                }
+            };
+            img.onerror = () => resolve(false);
+            img.src = source;
+        });
+    }
+
+    async function initLocalFolder() {
+        statusDiv.innerText = "加载图片中...";
+        // 在移动端，本地文件加载通常因安全原因失败，除非有服务器
+        // 这里主要依赖手动导入，但尝试加载
+        let successCount = 0;
+        for (let filename of IMAGE_CONFIG.files) {
+            const path = IMAGE_CONFIG.folder + filename;
+            const result = await processImage(path);
+            if (result) successCount++;
+        }
+        if (successCount > 0) {
+            statusDiv.innerText = `已加载 ${successCount} 张默认图`;
+        } else {
+            statusDiv.innerText = "请手动选择照片(上方按钮)";
+            errorDiv.style.display = 'block';
+            errorDiv.innerHTML = "⚠️ 手机浏览器无法直接读取本地文件夹。<br>请点击'选择文件'手动导入照片，<br>或确保通过 HTTPS 服务器访问。";
+        }
+    }
+
+    document.getElementById('file-input').addEventListener('change', async (e) => {
+        loadingDiv.style.display = 'block';
+        errorDiv.style.display = 'none';
+        loadedImages = []; // 清空旧的
+        const files = Array.from(e.target.files).filter(f => f.type.startsWith('image'));
+        for (let file of files.slice(0, 10)) {
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            await new Promise(resolve => {
+                reader.onload = async (ev) => {
+                    await processImage(ev.target.result);
+                    resolve();
+                };
+            });
+        }
+        loadingDiv.style.display = 'none';
+        statusDiv.innerText = `已导入 ${loadedImages.length} 张`;
+        if (currentState === STATE.PHOTO) calculateImageTargets(currentImageIndex);
+    });
+
+    /* ==================== 4. 手势逻辑 (方向指点) ==================== */
+    const videoElement = document.getElementsByClassName('input_video')[0];
+    
+    function showActionFeedback(icon) {
+        actionIcon.innerText = icon;
+        actionIcon.style.animation = 'none';
+        actionIcon.offsetHeight; 
+        actionIcon.style.animation = 'popupAnim 0.6s ease-out forwards';
+    }
+
+    function onResults(results) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        let gesture = 'None';
+
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            const landmarks = results.multiHandLandmarks[0];
+            
+            const isFingerOpen = (tipIdx, pipIdx) => {
+                const wrist = landmarks[0];
+                const tip = landmarks[tipIdx];
+                const pip = landmarks[pipIdx];
+                // 手机上Y坐标可能更稳定
+                return Math.hypot(tip.x - wrist.x, tip.y - wrist.y) > Math.hypot(pip.x - wrist.x, pip.y - wrist.y);
+            };
+            
+            const thumbOpen = isFingerOpen(4, 2);
+            const indexOpen = isFingerOpen(8, 6);
+            const middleOpen = isFingerOpen(12, 10);
+            const ringOpen = isFingerOpen(16, 14);
+            const pinkyOpen = isFingerOpen(20, 18);
+            const openCount = [thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen].filter(Boolean).length;
+
+            if (openCount <= 1) {
+                gesture = 'Fist';
+            } else if (openCount >= 4) {
+                gesture = 'OpenPalm';
+            } else if (indexOpen && !middleOpen && !ringOpen && !pinkyOpen) {
+                const tipY = landmarks[8].y;
+                const baseY = landmarks[5].y;
+                const diffY = tipY - baseY;
+                const threshold = 0.04; // 阈值
+
+                if (diffY < -threshold) gesture = 'PointUp';
+                else if (diffY > threshold) gesture = 'PointDown';
+                else gesture = 'Pointing';
+            } else {
+                gesture = 'Other';
+            }
+        }
+
+        debugDiv.innerText = `手势: ${gesture}`;
+
+        const now = Date.now();
+        if (gesture === 'Fist') {
+            if (currentState !== STATE.HEART) { 
+                currentState = STATE.HEART; 
+                calculateHeartTargets(); 
+            }
+        } else if (gesture === 'OpenPalm') {
+            if (currentState !== STATE.PHOTO) { 
+                currentState = STATE.PHOTO; 
+                calculateImageTargets(currentImageIndex); 
+            }
+        } else if (gesture === 'PointUp') {
+            if (now - lastSwitchTime > SWITCH_COOLDOWN) {
+                currentState = STATE.PHOTO;
+                currentImageIndex--;
+                if (currentImageIndex < 0) currentImageIndex = loadedImages.length - 1;
+                calculateImageTargets(currentImageIndex);
+                showActionFeedback('⬆️');
+                lastSwitchTime = now;
+            }
+        } else if (gesture === 'PointDown') {
+            if (now - lastSwitchTime > SWITCH_COOLDOWN) {
+                currentState = STATE.PHOTO;
+                currentImageIndex++;
+                if (currentImageIndex >= loadedImages.length) currentImageIndex = 0;
+                calculateImageTargets(currentImageIndex);
+                showActionFeedback('⬇️');
+                lastSwitchTime = now;
+            }
+        }
+
+        // 绘制粒子
+        if (currentState === STATE.HEART) { ctx.shadowBlur = 10; ctx.shadowColor = 'red'; }
+        else { ctx.shadowBlur = 0; }
+        particles.forEach(p => { p.update(); p.draw(ctx); });
+        ctx.shadowBlur = 0;
+    }
+
+    /* ==================== 5. 启动 (手机配置) ==================== */
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({ 
+        maxNumHands: 1, 
+        modelComplexity: 0, // 0 = Lite模型 (手机必备，速度快)
+        minDetectionConfidence: 0.5, 
+        minTrackingConfidence: 0.5 
+    });
+    hands.onResults(onResults);
+
+    const camera = new Camera(videoElement, {
+        onFrame: async () => { await hands.send({image: videoElement}); },
+        width: 640, // 降低分辨率，提升手机帧率
+        height: 480,
+        facingMode: 'user' // 强制前置摄像头
+    });
+
+    // 启动
+    initLocalFolder().then(() => {
+        calculateHeartTargets();
+        camera.start().catch(e => {
+            errorDiv.style.display = 'block';
+            errorDiv.innerText = "无法启动相机：请确保使用 HTTPS 访问并且已授权。";
+        });
+    });
+</script>
+</body>
+</html>
